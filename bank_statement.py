@@ -1643,8 +1643,43 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                         [m for m in NON_TRANSACTION_MARKERS if m in raw.lower()], "|", raw)
                     break
 
-                if re.fullmatch(r"\d+\s*of\s*\d+", raw.strip().lower()):
-                    dbg(f"p{page.number + 1} SKIP page number |", raw)
+                # Dynamic page/footer filter.
+                # 1) Standalone page numbers: "2", "Page 2", "2 of 3", "2/3".
+                # 2) Combined OCR footer lines: code + multiple numeric fragments.
+                #    Example: "23 10774E BUS-2018/09 2 3".
+                # No bank-specific code is hardcoded.
+                page_number_text = re.sub(
+                    r"^[\s\-–—|]+|[\s\-–—|]+$", "", raw.strip()
+                )
+                page_number_text = re.sub(r"\s+", " ", page_number_text).strip()
+                upper_footer_text = page_number_text.upper()
+
+                page_number_pattern = bool(re.fullmatch(
+                    r"(?:PAGE\s*)?\d+(?:\s*(?:OF|/)\s*\d+)?",
+                    upper_footer_text,
+                ))
+
+                # Footer codes usually contain a long alphanumeric token or
+                # a letter-led code with separators (e.g. BUS-2018/09).
+                has_footer_code = bool(
+                    re.search(r"\b(?=[A-Z0-9]{5,}\b)(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]+\b", upper_footer_text)
+                    or re.search(r"\b[A-Z]{2,}[A-Z0-9]*(?:[-/][A-Z0-9]+)+\b",
+                                 upper_footer_text)
+                )
+                numeric_fragments = re.findall(r"\d+", upper_footer_text)
+                has_combined_footer = has_footer_code and len(numeric_fragments) >= 2
+
+                # Footer page is usually in the bottom 8% of the page.
+                # Restricting by position protects transaction rows elsewhere.
+                bottom_margin = max(45, page.rect.height * 0.08)
+                in_bottom_margin = y >= page.rect.y1 - bottom_margin
+
+                if in_bottom_margin and (page_number_pattern or has_combined_footer):
+                    dbg(
+                        f"p{page.number + 1} SKIP dynamic bottom footer |",
+                        raw,
+                        f"(y={y:.1f}, page_height={page.rect.height:.1f})",
+                    )
                     continue
 
                 if PERIOD_LINE_RE.search(raw):
