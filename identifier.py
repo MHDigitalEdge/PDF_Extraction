@@ -1,6 +1,6 @@
 from bank_statement import identify_pdf_type
 
-pdf_path = r"D:\Github\PDF_Extraction\BWMNIB.pdf"
+pdf_path = r"D:\Github\PDF_Extraction\csyDqB.pdf"
 result = identify_pdf_type(pdf_path)
 
 print(result.to_string())

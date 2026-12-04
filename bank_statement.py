@@ -1637,7 +1637,12 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 ]
                 tokens = [str(item[1]).strip().lower() for item in row_words]
                 raw = " ".join(str(item[1]).strip() for item in row_words)
-
+                # Cheque-image pages: "Serial #: 648 Amount: $192.77" transaction nahi hai
+                if re.search(r"\bserial\s*#", raw, re.I) or re.match(
+                    r"^\s*amount\s*:\s*\$?\s*[\d,]+(?:\.\d+)?\s*$", raw, re.I
+                ):
+                    dbg(f"p{page.number + 1} SKIP cheque-image serial line |", raw)
+                    continue
                 if is_non_transaction_section(raw):
                     dbg(f"p{page.number + 1} BREAK non-transaction section:",
                         [m for m in NON_TRANSACTION_MARKERS if m in raw.lower()], "|", raw)
@@ -1829,7 +1834,13 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
 
     if df.empty:
         return df
-
+    # Remove Serial #: 648 Amount: $192.77 from Description
+    df = df[
+        ~df["Description"].str.contains(
+            r"\bserial\s*#?\s*:?\s*\d*\s*amount\s*:?\s*\$?\s*[\d,]+(?:\.\d+)?",
+            case=False, regex=True, na=False,
+        )
+    ].reset_index(drop=True)
     # ---------------- cleaning ----------------
     desc_lower = df["Description"].str.strip().str.lower()
     date_empty = df["Date"].str.strip().eq("")
