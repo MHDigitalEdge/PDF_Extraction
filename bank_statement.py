@@ -983,14 +983,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         if debug:
             print("[DBG]", *args)
 
-    # ------------------------------------------------------
-    # AMOUNT VALIDATION
-    # ------------------------------------------------------
-    # Kuch banks (e.g. Scotiabank) whole-number amounts bina decimals ke likhte hain:
-    # "2", "300", "1,500". AMOUNT_RE (decimals wala) inhe reject kar deta tha, is liye
-    # Withdraw/Deposit gayab ho jata tha. Integers sirf amount columns mein, aur sirf
-    # asli table context (header mila ya transactions shuru ho chuki hon) mein accept hote
-    # hain, taake header/address/footer ke numbers (31, 2025, 29256...) amount na ban jayein.
     INT_AMOUNT_RE = re.compile(r"^\(?-?\$?\d{1,3}(?:,\d{3})*\)?$|^\(?-?\$?\d+\)?$")
     ANY_AMOUNT_RE = re.compile(
         f"(?:{AMOUNT_RE.pattern})|(?:{INT_AMOUNT_RE.pattern})", AMOUNT_RE.flags
@@ -1013,8 +1005,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
             return None
 
     def find_period(doc, first_text):
-        # First page ka full OCR text priority par hota hai. Table-only OCR
-        # se statement period/header miss ho sakta hai.
+       
         texts = [first_text]
         if len(doc) > 1:
             texts.append(page_text(1))
@@ -1166,6 +1157,18 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     def is_footer(tokens):
         text = " ".join(tokens)
 
+       
+        if (
+            "number of items processed" in text
+            or "number of cheques" in text
+            or "security tip" in text
+        ):
+            return True
+
+        # Page ke bottom par akela "continued" / "(continued)"
+        if tokens and all(t.strip("()") == "continued" for t in tokens):
+            return True
+
         if any(marker in text for marker in FOOTER_MARKERS):
             return True
         if "chqs" in tokens and "enclosed" in tokens:
@@ -1258,8 +1261,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     # DATE DETECTION (FIXED)
     # ------------------------------------------------------
     def looks_like_real_date(candidate):
-        # Asli date mein month ka naam ya separator (/ . -) hona chahiye.
-        # Pure digits (reference no, wrapped description) date nahi maane jayenge.
+      
         return bool(
             re.search(r"[A-Za-z]", candidate)
             or re.search(r"\d[/.-]\d", candidate)
@@ -1331,9 +1333,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
 
             target = None
 
-            # Amount tokens ko word ke center se nahi, column ke sath OVERLAP se assign karo.
-            # Right-aligned amounts (wide numbers) ka center header ke left edge se
-            # pehle aa jata hai aur galti se Description/pichle column mein chala jata hai.
             if is_amount_value(text):
                 best_overlap = 0
                 for column in amount_cols:
@@ -1643,6 +1642,15 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 ):
                     dbg(f"p{page.number + 1} SKIP cheque-image serial line |", raw)
                     continue
+
+                # Cheque-image pages (BMO): "Cheque #520   5,000.00" / "ISN: 6518014337"
+                # Asli transaction "Cheque, NO.520" hoti hai (comma ke sath), isliye conflict nahi.
+                if re.match(r"^\s*cheque\s*#\s*\d+\s+\$?[\d,]+(?:\.\d+)?\s*$", raw, re.I) or re.match(
+                    r"^\s*isn\s*:\s*\d+\s*$", raw, re.I
+                ):
+                    dbg(f"p{page.number + 1} SKIP cheque-image header line |", raw)
+                    continue
+
                 if is_non_transaction_section(raw):
                     dbg(f"p{page.number + 1} BREAK non-transaction section:",
                         [m for m in NON_TRANSACTION_MARKERS if m in raw.lower()], "|", raw)
@@ -1910,7 +1918,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         df["Date"] = df["Date"].replace("", pd.NA).ffill().fillna("")
 
     return df
-
 
 
 ocr = RapidOCR()
