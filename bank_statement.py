@@ -1921,7 +1921,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
 
 
 ocr = RapidOCR()
-CARD_TYPE_KEYWORDS = ("mastercard", "visa", "card")
+CARD_TYPE_KEYWORDS = ("mastercard", "visa", "card","visaj")
 def check_td_bank(pdf_path):
 
     with pymupdf.open(pdf_path) as pdf:

@@ -1,6 +1,6 @@
 import pymupdf as fitz
 
-pdf_path = r"C:\Users\farha\OneDrive\Desktop\python project\pdf_work\RBC.pdf"
+pdf_path = r"D:\Github\PDF_Extraction\credit_card.pdf"
 
 doc = fitz.open(pdf_path)
 
