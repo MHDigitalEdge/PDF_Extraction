@@ -119,90 +119,64 @@ def CC_to_number(s):
     return -v if neg else v
 
 
-
-def CC_parse_date(text, due=None, day_first=False):
-    """Text -> datetime. Saal na ho to payment due date se lagta hai."""
-
-    t = re.sub(
-        r"(\d)(st|nd|rd|th)\b",
-        r"\1",
-        str(text).strip(),
-        flags=re.I
-    ).replace(",", " ")
-
+# CHANGED (1/4): dayfirst parameter add hua. Default False = purana behavior (MM/DD).
+def CC_parse_date(text, due=None, dayfirst=False):
+    """Text -> datetime. Saal na ho to payment due date se lagta hai.
+    dayfirst=True ho to 13/11 ya 04/12 ko DD/MM maana jayega."""
+    t = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", str(text).strip(), flags=re.I).replace(",", " ")
     t = " ".join(t.split())
 
     month = day = year = None
-
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", t)
-
     if m:
         year, month, day = int(m[1]), int(m[2]), int(m[3])
-
     else:
-        m = re.match(
-            r"^([a-z]{3})[a-z]*\.?\s*(\d{1,2})(?:\s+(\d{4}))?$",
-            t,
-            re.I
-        )
-
+        m = re.match(r"^([a-z]{3})[a-z]*\.?\s*(\d{1,2})(?:\s+(\d{4}))?$", t, re.I)
         if m:
-            month = CC_MONTH_MAP[m[1].lower()]
-            day = int(m[2])
-            year = int(m[3]) if m[3] else None
-
+            month, day, year = CC_MONTH_MAP[m[1].lower()], int(m[2]), int(m[3]) if m[3] else None
         else:
-            m = re.match(
-                r"^(\d{1,2})\s*([a-z]{3})[a-z]*\.?(?:\s+(\d{4}))?$",
-                t,
-                re.I
-            )
-
+            m = re.match(r"^(\d{1,2})\s*([a-z]{3})[a-z]*\.?(?:\s+(\d{4}))?$", t, re.I)
             if m:
-                month = CC_MONTH_MAP[m[2].lower()]
-                day = int(m[1])
-                year = int(m[3]) if m[3] else None
-
+                month, day, year = CC_MONTH_MAP[m[2].lower()], int(m[1]), int(m[3]) if m[3] else None
             else:
-                m = re.match(
-                    r"^(\d{1,2})[/\-.](\d{1,2})(?:[/\-.](\d{2,4}))?$",
-                    t
-                )
-
+                m = re.match(r"^(\d{1,2})[/\-.](\d{1,2})(?:[/\-.](\d{2,4}))?$", t)
                 if m:
-                    first = int(m[1])
-                    second = int(m[2])
-
-                    if day_first:
-                        day, month = first, second
-                    else:
-                        month, day = first, second
-
+                    a, b = int(m[1]), int(m[2])
+                    day, month = (a, b) if dayfirst else (b, a)   # pehle: month, day = a, b
                     year = int(m[3]) if m[3] else None
-
                     if year is not None and year < 100:
                         year += 2000
-
     if month is None:
         return pd.NaT
-
     try:
         if year is not None:
             return datetime(year, month, day)
-
         if due is None:
             return pd.NaT
-
         d = datetime(due.year, month, day)
-
-        return (
-            d
-            if d <= due
-            else datetime(due.year - 1, month, day)
-        )
-
+        return d if d <= due else datetime(due.year - 1, month, day)
     except ValueError:
         return pd.NaT
+
+
+# CHANGED (2/4): naya helper, sirf date order detect karta hai
+def CC_detect_dayfirst(doc, raw_dates):
+    """dd/mm ya mm/dd ka pata lagao. True = day pehle."""
+    # 1) header mein "dd/mm" ya "mm/dd" likha ho
+    for page in doc:
+        t = " ".join(w[4] for w in CC_get_words(page)[0]).lower()
+        if "dd/mm" in t:
+            return True
+        if "mm/dd" in t:
+            return False
+    # 2) data se: 13/11 jaisi date mili (pehla part > 12) to dayfirst
+    first_big = second_big = False
+    for s in raw_dates:
+        m = re.match(r"^(\d{1,2})[/\-.](\d{1,2})", str(s))
+        if m:
+            first_big |= int(m[1]) > 12
+            second_big |= int(m[2]) > 12
+    return first_big and not second_big
 
 
 def CC_find_payment_due_date(doc):
@@ -218,6 +192,8 @@ def CC_find_payment_due_date(doc):
                 return d
     m = re.search(r"\b(20\d{2})\b", texts[0] if texts else "")
     return datetime(int(m.group(1)), 12, 31) if m else None
+
+
 # ------------------------------------------------------------------
 # Word / line helpers
 # ------------------------------------------------------------------
@@ -267,6 +243,7 @@ def CC_page_words(page, cut_y=0, x_limit=None):
                 continue
         out.append((x0, y0, x1, y1, w[4]))
     return out
+
 
 def CC_prep_words(ws):
     """Minus sign ko number se jod do: '-' '33.00' -> '-33.00', '33.00' '-' -> '33.00-'."""
@@ -342,61 +319,22 @@ def CC_find_header(page):
 # Line parsing:  [date] [date] [description ...] [amount]
 # ------------------------------------------------------------------
 def CC_read_date(toks, i):
-    """
-    Current index se date read karta hai.
-
-    Supports:
-        Feb 28
-        Mar 1
-        Feb 28, 2026
-        02/28/2026
-        2026-02-28
-    """
-
+    """Current index se date read karta hai (1, 2 ya 3 tokens).
+    Supports: Feb 28 | Feb 28, 2026 | 02/28/2026 | 13/11 | 2026-02-28"""
     if i >= len(toks):
         return None, i
 
-    # ----------------------------------------------------------
-    # SINGLE TOKEN DATE
-    # ----------------------------------------------------------
     t = toks[i][4].rstrip(",")
-
     if CC_DATE_RE.match(t):
         return t, i + 1
 
-    # ----------------------------------------------------------
-    # TWO TOKEN DATE
-    # Example:
-    # Feb 28
-    # Mar 1
-    # ----------------------------------------------------------
     if i + 1 < len(toks):
-
-        t2 = (
-            t
-            + " "
-            + toks[i + 1][4].rstrip(",")
-        )
-
+        t2 = t + " " + toks[i + 1][4].rstrip(",")
         if CC_DATE_RE.match(t2):
             return t2, i + 2
 
-    # ----------------------------------------------------------
-    # THREE TOKEN DATE
-    # Example:
-    # Feb 28 2026
-    # Mar 1 2026
-    # ----------------------------------------------------------
     if i + 2 < len(toks):
-
-        t3 = (
-            t
-            + " "
-            + toks[i + 1][4].rstrip(",")
-            + " "
-            + toks[i + 2][4].rstrip(",")
-        )
-
+        t3 = t + " " + toks[i + 1][4].rstrip(",") + " " + toks[i + 2][4].rstrip(",")
         if CC_DATE_RE.match(t3):
             return t3, i + 3
 
@@ -404,205 +342,109 @@ def CC_read_date(toks, i):
 
 
 def CC_parse_line(ws, cut_x):
-    """
-    Transaction row parse karta hai.
+    """Transaction row parse karta hai. REF.# ho ya na ho, pehli 2 dates
+    Transaction Date / Posting Date maani jati hain.
+    Amount na mile to bhi row banti hai (Amount=None), agli wrapped line se amount judega."""
 
-    Supported formats:
-        Feb 28 Mar 1 Description 134.85
-        001 Feb 28 Mar 1 Description 134.85
-        002 Feb 28 Mar 1 Description 79.17
-
-    Yani REF.# ho ya na ho, parser first 2 actual dates
-    ko Transaction Date / Posting Date samjhega.
-    """
-
-    # ----------------------------------------------------------
-    # FIRST DATE FIND KARO
-    # ----------------------------------------------------------
-    first_date_idx = None
+    # ---------------- FIRST DATE ----------------
     d1 = None
     i = 0
-
     while i < len(ws):
-
         d, next_i = CC_read_date(ws, i)
-
         if d:
-            first_date_idx = i
             d1 = d
             i = next_i
             break
-
         i += 1
 
     if d1 is None:
         return None
 
-    # ----------------------------------------------------------
-    # SECOND DATE FIND KARO
-    # ----------------------------------------------------------
+    # ---------------- SECOND DATE ----------------
     d2 = None
-    second_date_idx = None
-
     j = i
-
     while j < len(ws):
-
         d, next_j = CC_read_date(ws, j)
-
         if d:
             d2 = d
-            second_date_idx = j
             i = next_j
             break
-
         j += 1
 
     if d2 is None:
         return None
 
-    # ----------------------------------------------------------
-    # AB SECOND DATE KE BAAD DESCRIPTION + AMOUNT HAI
-    # ----------------------------------------------------------
+    # ---------------- DESCRIPTION + AMOUNT ----------------
     rest = ws[i:]
-
     if not rest:
         return None
 
-    # ----------------------------------------------------------
-    # LAST AMOUNT-JAISE WORD FIND KARO
-    # ----------------------------------------------------------
     amount_idx = None
-
     for k in range(len(rest) - 1, -1, -1):
-
-        value = rest[k][4].strip()
-
-        if CC_AMOUNT_RE.match(value):
+        if CC_AMOUNT_RE.match(rest[k][4].strip()):
             amount_idx = k
             break
 
-    # Amount mandatory hai
-    if amount_idx is None:
-        return None
-
-    amount = rest[amount_idx][4]
-
-    # ----------------------------------------------------------
-    # DESCRIPTION
-    # ----------------------------------------------------------
-    desc_words = rest[:amount_idx]
+    # CHANGED (3/4): amount mandatory nahi. Na mile to None (amount agli line par ho sakti hai)
+    amount = rest[amount_idx][4] if amount_idx is not None else None
+    desc_words = rest[:amount_idx]      # amount_idx None ho to poori rest (slice [:None])
 
     # Type / category column remove
     if cut_x is not None:
-        desc_words = [
-            w for w in desc_words
-            if w[0] < cut_x
-        ]
+        desc_words = [w for w in desc_words if w[0] < cut_x]
 
-    description = " ".join(
-        w[4] for w in desc_words
-    ).strip()
+    description = " ".join(w[4] for w in desc_words).strip()
 
-    # ----------------------------------------------------------
-    # DESCRIPTION EMPTY HO TO INVALID
-    # ----------------------------------------------------------
     if not description:
         return None
 
-    desc_x = (
-        desc_words[0][0]
-        if desc_words
-        else None
-    )
+    desc_x = desc_words[0][0] if desc_words else None
 
-    # ----------------------------------------------------------
-    # RECORD
-    # ----------------------------------------------------------
     rec = {
         "Transaction Date": d1,
         "Posting Date": d2,
         "Description": description,
-        "Amount": amount
+        "Amount": amount,
     }
-
     return rec, desc_x
 
-def CC_extract_with_lines(page, cut_y, type_x, x_limit, debug=False):
 
-    cut_x = (
-        type_x - 8
-        if type_x is not None
-        else None
-    )
+def CC_extract_with_lines(page, cut_y, type_x, x_limit, debug=False):
+    cut_x = type_x - 8 if type_x is not None else None
 
     records = []
-
     last = None
     last_y = None
     desc_x = None
     wraps = 0
-
     unparsed = []
 
-    # ----------------------------------------------------------
-    # ALL TABLE LINES
-    # ----------------------------------------------------------
-    for line in CC_get_lines(
-        CC_page_words(
-            page,
-            cut_y,
-            x_limit
-        )
-    ):
+    for line in CC_get_lines(CC_page_words(page, cut_y, x_limit)):
 
         ws = CC_prep_words(line["words"])
-
-        text = " ".join(
-            w[4]
-            for w in ws
-        )
+        text = " ".join(w[4] for w in ws)
 
         if debug:
-            print(
-                f"   LINE y={line['y']:.1f}: {text}"
-            )
+            print(f"   LINE y={line['y']:.1f}: {text}")
 
-        # ------------------------------------------------------
         # FOOTER
-        # ------------------------------------------------------
         if CC_is_footer_line(text.lower()):
             break
 
-        # ------------------------------------------------------
         # TRY TRANSACTION
-        # ------------------------------------------------------
-        parsed = CC_parse_line(
-            ws,
-            cut_x
-        )
+        parsed = CC_parse_line(ws, cut_x)
 
         if parsed:
-
             last = parsed[0]
             desc_x = parsed[1]
-
             records.append(last)
-
             last_y = line["y"]
             wraps = 0
-
             if debug:
-                print(
-                    "   ACCEPT:",
-                    last
-                )
-
+                print("   ACCEPT:", last)
             continue
 
-        # ------------------------------------------------------
         # WRAPPED DESCRIPTION
-        # ------------------------------------------------------
         if (
             last is not None
             and last_y is not None
@@ -610,7 +452,6 @@ def CC_extract_with_lines(page, cut_y, type_x, x_limit, debug=False):
             and wraps < CC_MAX_WRAP_LINES
             and ":" not in text
         ):
-
             body = ws
 
             # Agar amount next line par hai
@@ -619,95 +460,49 @@ def CC_extract_with_lines(page, cut_y, type_x, x_limit, debug=False):
                 and body
                 and CC_AMOUNT_RE.match(body[-1][4])
             ):
-
                 last["Amount"] = body[-1][4]
                 body = body[:-1]
 
             # Type column remove
             if cut_x is not None:
-                body = [
-                    w for w in body
-                    if w[0] < cut_x
-                ]
+                body = [w for w in body if w[0] < cut_x]
 
             # Description alignment
             ok_x = (
                 desc_x is None
-                or (
-                    body
-                    and body[0][0] >= desc_x - CC_WRAP_X_TOL
-                )
+                or (body and body[0][0] >= desc_x - CC_WRAP_X_TOL)
             )
 
             # Wrapped line date se start na ho
             if (
                 body
                 and ok_x
-                and not CC_DATE_RE.match(
-                    body[0][4].rstrip(",")
-                )
+                and not CC_DATE_RE.match(body[0][4].rstrip(","))
             ):
-
-                extra = " ".join(
-                    w[4]
-                    for w in body
-                )
-
-                last["Description"] = (
-                    last["Description"]
-                    + " "
-                    + extra
-                ).strip()
-
+                extra = " ".join(w[4] for w in body)
+                last["Description"] = (last["Description"] + " " + extra).strip()
                 last_y = line["y"]
                 wraps += 1
-
                 continue
 
-        # ------------------------------------------------------
         # UNPARSED
-        # ------------------------------------------------------
         unparsed.append(text)
-
         if debug:
-            print(
-                "   UNPARSED:",
-                text
-            )
-
+            print("   UNPARSED:", text)
         last = None
 
-    # ----------------------------------------------------------
-    # ONLY VALID TRANSACTIONS
-    # ----------------------------------------------------------
-    records = [
-        r
-        for r in records
-        if r["Amount"] is not None
-    ]
+    # Sirf wo rows jinka amount mila
+    records = [r for r in records if r["Amount"] is not None]
 
-    # ----------------------------------------------------------
-    # DEBUG
-    # ----------------------------------------------------------
     if debug:
-
-        print(
-            f"\n   cut_y={cut_y}, "
-            f"type_x={type_x}, "
-            f"x_limit={x_limit}, "
-            f"rows={len(records)}"
-        )
-
+        print(f"\n   cut_y={cut_y}, type_x={type_x}, x_limit={x_limit}, rows={len(records)}")
         if unparsed:
             print("\n   UNPARSED LINES:")
-
             for t in unparsed[:20]:
-                print(
-                    "   ->",
-                    t
-                )
+                print("   ->", t)
 
     return records
+
 
 # ------------------------------------------------------------------
 # Fallback: find_tables (lines = lattice, text = stream), sirf table ke area mein
@@ -753,87 +548,47 @@ def CC_extract_with_tables(page, x_limit=None):
 # ------------------------------------------------------------------
 # MAIN FUNCTION
 # ------------------------------------------------------------------
-
 def CC_extract_credit_card(path, debug=False):
-
-    cols = [
-        "Transaction Date",
-        "Posting Date",
-        "Description",
-        "Amount"
-    ]
+    """Credit card PDF -> DataFrame
+    Columns: Transaction Date, Post Date, Description, Amount
+    Dates dd/mm/yyyy, Amount float (negative sign ke saath).
+    Payment due date: df.attrs['payment_due_date']"""
+    cols = ["Transaction Date", "Posting Date", "Description", "Amount"]
 
     doc = pymupdf.open(path)
-
     due = CC_find_payment_due_date(doc)
 
-    # NEW: PDF ke header se date format detect karo
-    first_page_text = doc[0].get_text("text") if len(doc) else ""
-
-    day_first = bool(
-        re.search(r"\bdd\s*/\s*mm\b", first_page_text, re.I)
-    )
-
-    if debug:
-        print("Payment due date:", due)
-        print("Day first format:", day_first)
-
-    transactions = []
-    last_type_x = None
-    last_x_limit = None
-
+    transactions, last_type_x, last_x_limit = [], None, None
     for page_num, page in enumerate(doc, 1):
-
         cut_y, type_x, x_limit = CC_find_header(page)
-
-        if cut_y is None:
-            cut_y, type_x, x_limit = (
-                0,
-                last_type_x,
-                last_x_limit
-            )
+        if cut_y is None:       # header nahi mila: page ke top se, pichla Type column / x_limit
+            cut_y, type_x, x_limit = 0, last_type_x, last_x_limit
         else:
-            last_type_x = type_x
-            last_x_limit = x_limit
+            last_type_x, last_x_limit = type_x, x_limit
 
         if debug:
             print(f"Page {page_num}")
-
-        records = CC_extract_with_lines(
-            page,
-            cut_y,
-            type_x,
-            x_limit,
-            debug
-        )
-
+        records = CC_extract_with_lines(page, cut_y, type_x, x_limit, debug)
         if not records and not CC_get_words(page)[1]:
             records = CC_extract_with_tables(page, x_limit)
-
         transactions.extend(records)
 
+    # CHANGED (4/4): doc close hone se PEHLE date order detect karo
+    dayfirst = CC_detect_dayfirst(
+        doc,
+        [r["Transaction Date"] for r in transactions]
+        + [r["Posting Date"] for r in transactions],
+    )
     doc.close()
 
     df = pd.DataFrame(transactions, columns=cols)
 
-    # NEW: detected date format pass karo
     for col in ("Transaction Date", "Posting Date"):
-
         df[col] = pd.to_datetime(
-            df[col].apply(
-                lambda s: CC_parse_date(
-                    s,
-                    due,
-                    day_first=day_first
-                )
-            )
+            df[col].apply(lambda s: CC_parse_date(s, due, dayfirst))
         ).dt.strftime("%d/%m/%Y")
-
     df["Amount"] = df["Amount"].apply(CC_to_number)
-
-    df = df.rename(
-        columns={"Posting Date": "Post Date"}
-    ).reset_index(drop=True)
+    df = df.rename(columns={"Posting Date": "Post Date"}).reset_index(drop=True)
 
     return df
 
@@ -917,8 +672,19 @@ FOOTER_MARKERS = (
     "cheques enclosed",
     "next statement date",
     "next statement date is",
+    # NEW: RBC footer
+    "please check this account statement",
+    "without delay and advise",
+    "error or omission",
+    "indicate that a cheque",
+    "has been successfully",
+    "for your records",
+    "additional copies will be subject",
+    "nominal fee",
+    "trademarks of",
+    "royal bank of canada",
+    "gst registration",
 )
-
 NON_TRANSACTION_MARKERS = (
     "monthly aver",
     "monthly average",
@@ -1082,8 +848,11 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
             print("[DBG]", *args)
 
     INT_AMOUNT_RE = re.compile(r"^\(?-?\$?\d{1,3}(?:,\d{3})*\)?$|^\(?-?\$?\d+\)?$")
+    # NEW: 1 decimal wali amounts (774.9, 5,198.9, 11.5) - kuch banks trailing zero hata dete hain
+    ANY_DEC_RE = re.compile(r"^\(?-?\$?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+\)?-?(?:cr|dr)?$", re.I)
     ANY_AMOUNT_RE = re.compile(
-        f"(?:{AMOUNT_RE.pattern})|(?:{INT_AMOUNT_RE.pattern})", AMOUNT_RE.flags
+        f"(?:{AMOUNT_RE.pattern})|(?:{INT_AMOUNT_RE.pattern})|(?:{ANY_DEC_RE.pattern})",
+        AMOUNT_RE.flags,
     )
     int_state = {"allow": False}
 
@@ -1091,7 +860,9 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         value = str(value).replace(" ", "")
         if AMOUNT_RE.fullmatch(value):
             return True
-        return int_state["allow"] and bool(INT_AMOUNT_RE.fullmatch(value))
+        return int_state["allow"] and bool(
+            INT_AMOUNT_RE.fullmatch(value) or ANY_DEC_RE.fullmatch(value)
+        )
 
     # ------------------------------------------------------
     # STATEMENT PERIOD
