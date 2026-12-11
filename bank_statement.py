@@ -672,7 +672,7 @@ FOOTER_MARKERS = (
     "cheques enclosed",
     "next statement date",
     "next statement date is",
-    # NEW: RBC footer
+    # RBC footer
     "please check this account statement",
     "without delay and advise",
     "error or omission",
@@ -682,7 +682,6 @@ FOOTER_MARKERS = (
     "additional copies will be subject",
     "nominal fee",
     "trademarks of",
-    "royal bank of canada",
     "gst registration",
 )
 NON_TRANSACTION_MARKERS = (
@@ -848,7 +847,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
             print("[DBG]", *args)
 
     INT_AMOUNT_RE = re.compile(r"^\(?-?\$?\d{1,3}(?:,\d{3})*\)?$|^\(?-?\$?\d+\)?$")
-    # NEW: 1 decimal wali amounts (774.9, 5,198.9, 11.5) - kuch banks trailing zero hata dete hain
+    # 1 decimal wali amounts (774.9, 5,198.9, 11.5) - kuch banks trailing zero hata dete hain
     ANY_DEC_RE = re.compile(r"^\(?-?\$?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+\)?-?(?:cr|dr)?$", re.I)
     ANY_AMOUNT_RE = re.compile(
         f"(?:{AMOUNT_RE.pattern})|(?:{INT_AMOUNT_RE.pattern})|(?:{ANY_DEC_RE.pattern})",
@@ -874,7 +873,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
             return None
 
     def find_period(doc, first_text):
-       
+
         texts = [first_text]
         if len(doc) > 1:
             texts.append(page_text(1))
@@ -1026,7 +1025,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     def is_footer(tokens):
         text = " ".join(tokens)
 
-       
         if (
             "number of items processed" in text
             or "number of cheques" in text
@@ -1088,23 +1086,28 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         )
 
     def clean_transaction_record(record):
-        """Normalize description and validate all three amount columns.
+        """Description normalize karo aur teeno amount columns validate karo.
 
-        Description ke starting numeric/special tokens ko blindly remove nahi
-        karte, kyun ke wrapped descriptions mein aise tokens valid ho sakte hain.
+        Amount column mein gira hua non-amount text (jaise description ka overflow)
+        ab chupke se delete nahi hota, balkay description mein wapas jud jata hai.
+        Khali-description wali row (page number "1 of 1") mein overflow nahi jodte.
         """
-        record["Description"] = re.sub(
-            r"\s+", " ", str(record["Description"])
-        ).strip()
+        desc_parts = [str(record["Description"])]
 
         for column in ("Withdraw", "Deposit", "Balance"):
-            values = str(record[column]).split()
-            valid_values = [
-                value for value in values
-                if is_amount_value(value)
-            ]
-            record[column] = " ".join(valid_values)
+            valid, overflow = [], []
+            for value in str(record[column]).split():
+                (valid if is_amount_value(value) else overflow).append(value)
+            record[column] = " ".join(valid)
 
+            if str(record["Description"]).strip():
+                desc_parts.extend(
+                    w for w in overflow
+                    if re.search(r"[A-Za-z]", w) and w.lower() not in ("cr", "dr")
+                )
+
+        text = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", " ".join(desc_parts))
+        record["Description"] = re.sub(r"\s+", " ", text).strip()
         return record
 
     def normalize_date_candidate(candidate):
@@ -1127,21 +1130,31 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         return fix_ocr_date(candidate)
 
     # ------------------------------------------------------
-    # DATE DETECTION (FIXED)
+    # DATE DETECTION
     # ------------------------------------------------------
     def looks_like_real_date(candidate):
-      
+
         return bool(
             re.search(r"[A-Za-z]", candidate)
             or re.search(r"\d[/.-]\d", candidate)
         )
 
     def find_date_in_tokens(indexed_tokens, strict=False):
-        """Token list se 1-4 words wali date aur uske original indexes find karo."""
+        """Token list se 1-4 words wali date aur uske original indexes find karo.
+
+        strict=True (fallback) mein date sirf row ke bilkul shuru mein maani jati hai,
+        taake description ke andar ka koi token date samajh kar nikal na jaye.
+        """
         texts = [text for _, text, _ in indexed_tokens]
 
         for token_count in (4, 3, 2, 1):
+            first_real = next(
+                (k for k, t in enumerate(texts) if re.search(r"[A-Za-z0-9]", t)), 0
+            )
             for start_index in range(len(texts) - token_count + 1):
+                if strict and start_index != first_real:
+                    continue
+
                 raw_candidate = " ".join(texts[start_index:start_index + token_count])
                 candidate = normalize_date_candidate(raw_candidate)
 
@@ -1181,8 +1194,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
             if date_value:
                 return date_value, date_indexes, True
 
-        # Fallback: sirf asli-looking date (month name / separator wali),
-        # aur sirf amount columns ke left side ke tokens mein.
         fallback_tokens = (
             [item for item in indexed_row if item[0] < amount_left]
             if amount_left is not None
@@ -1241,7 +1252,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
 
     def is_scanned(native_words):
         # Native text ko hamesha priority do.
-        # Page par image/logo/handwritten annotation honay se native text replace nahi hoga.
         return len(native_words) == 0
 
     def ocr_table_only(page):
@@ -1311,9 +1321,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     first_words, first_is_ocr = get_words(doc[0])
 
     if first_is_ocr:
-        # ocr_table_only() table area ko crop karta hai; statement period
-        # aksar page ke upper header mein hota hai. Is liye first page ka
-        # full-page low-DPI OCR alag se chalao.
         first_full_words = ocr_words(doc[0], dpi=LOW_DPI)
         first_text = " ".join(
             str(word[4]) for word in sorted(
@@ -1407,7 +1414,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         previous_month_day = date_year_state["last_month_day"]
 
         # Dates ascending order mein hain: month/day peeche jaye to naya year.
-        # Example: Jul 23 -> Aug 22 -> Jan 23 = same year, same year, next year.
         if previous_month_day is not None and month_day < previous_month_day:
             current_year += 1
             candidate = CC_parse_date(value, datetime(current_year, 12, 31))
@@ -1455,13 +1461,10 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 if last_positions is not None:
                     bounds = build_bounds(last_positions)
                 elif document_positions is not None:
-                    # First page ko later page ke known column positions mil jayenge.
                     bounds = build_bounds(document_positions)
                 elif document_inferred_bounds is not None:
-                    # Header poori PDF mein nahi mila, lekin amount columns infer ho gaye.
                     bounds = document_inferred_bounds
                 else:
-                    # Last fallback: current page se khud bounds infer karo.
                     bounds = infer_bounds(words)
 
                 if bounds is None:
@@ -1496,7 +1499,8 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
             last_y = None
 
             # ---------------- process lines ----------------
-            for line in get_lines(usable_words):
+            page_lines = get_lines(usable_words)
+            for li, line in enumerate(page_lines):
                 y = line["y"]
                 # (center_x, text, x0, x1)
                 row_words = [
@@ -1513,7 +1517,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                     continue
 
                 # Cheque-image pages (BMO): "Cheque #520   5,000.00" / "ISN: 6518014337"
-                # Asli transaction "Cheque, NO.520" hoti hai (comma ke sath), isliye conflict nahi.
                 if re.match(r"^\s*cheque\s*#\s*\d+\s+\$?[\d,]+(?:\.\d+)?\s*$", raw, re.I) or re.match(
                     r"^\s*isn\s*:\s*\d+\s*$", raw, re.I
                 ):
@@ -1525,11 +1528,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                         [m for m in NON_TRANSACTION_MARKERS if m in raw.lower()], "|", raw)
                     break
 
-                # Dynamic page/footer filter.
-                # 1) Standalone page numbers: "2", "Page 2", "2 of 3", "2/3".
-                # 2) Combined OCR footer lines: code + multiple numeric fragments.
-                #    Example: "23 10774E BUS-2018/09 2 3".
-                # No bank-specific code is hardcoded.
+                # Dynamic page/footer filter (standalone page numbers, combined OCR footers).
                 page_number_text = re.sub(
                     r"^[\s\-–—|]+|[\s\-–—|]+$", "", raw.strip()
                 )
@@ -1541,8 +1540,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                     upper_footer_text,
                 ))
 
-                # Footer codes usually contain a long alphanumeric token or
-                # a letter-led code with separators (e.g. BUS-2018/09).
                 has_footer_code = bool(
                     re.search(r"\b(?=[A-Z0-9]{5,}\b)(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]+\b", upper_footer_text)
                     or re.search(r"\b[A-Z]{2,}[A-Z0-9]*(?:[-/][A-Z0-9]+)+\b",
@@ -1551,8 +1548,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 numeric_fragments = re.findall(r"\d+", upper_footer_text)
                 has_combined_footer = has_footer_code and len(numeric_fragments) >= 2
 
-                # Footer page is usually in the bottom 8% of the page.
-                # Restricting by position protects transaction rows elsewhere.
                 bottom_margin = max(45, page.rect.height * 0.08)
                 in_bottom_margin = y >= page.rect.y1 - bottom_margin
 
@@ -1580,9 +1575,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                     dbg(f"p{page.number + 1} BREAK footer (rest of page dropped) |", raw)
                     break
 
-                # Date ko Date column se priority ke saath identify karo.
-                # Integer amounts sirf asli table context mein: is page par header mila ho,
-                # ya is page par decimals wali asli transaction (Balance) pehle ban chuki ho.
+                # Integer amounts sirf asli table context mein.
                 int_state["allow"] = bool(header_found or strict_seen)
 
                 amount_lefts = [
@@ -1612,8 +1605,13 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 if detected_date:
                     record["Date"] = detected_date
 
-                if record["Description"].lower().startswith(("opening balance", "closing balance")):
-                    dbg(f"p{page.number + 1} SKIP opening/closing |", raw)
+                # Opening/Closing balance aur "Account Fees: $x" summary lines transaction nahi.
+                # Inke baad wrap-chain bhi tod do taake agli line pichli row mein na chipke.
+                if record["Description"].lower().startswith(
+                    ("opening balance", "closing balance", "account fees")
+                ):
+                    dbg(f"p{page.number + 1} SKIP opening/closing/fees |", raw)
+                    last_record, last_y = None, None
                     continue
 
                 # Period ending wali row poori skip.
@@ -1623,11 +1621,8 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
 
                 has_transaction_amount = has_amount(record)
 
-                # Wrapped-line safety:
-                # Agar date Date column ke BAHAR mili (yani description ke andar ka
-                # token), row mein amount nahi hai aur ye pichli row ke bilkul qareeb
-                # hai, to ye continuation hai. Date tokens wapas description mein
-                # shamil kar do, naya transaction mat banao.
+                # Wrapped-line safety: date Date column ke BAHAR mili, amount nahi hai
+                # aur pichli row ke qareeb hai to ye continuation hai.
                 looks_wrapped = (
                     started
                     and last_record is not None
@@ -1648,10 +1643,6 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 has_date = bool(DATE_RE.fullmatch(record["Date"]))
                 has_description = bool(record["Description"].strip())
 
-                # New transaction: description ke first character par koi restriction nahi.
-                # Digits, symbols, punctuation aur letters sab allowed hain.
-                # Native PDFs mein amount/date wali line ki description alag line par ho
-                # sakti hai (multi-line cell). Description khali ho tab bhi row rakho.
                 # Multi-line cell: date + description pehli line par, amount agli line par
                 # (e.g. RBC "02 Jan e-Transfer ..." / "CA7HNhvD  5,602.27"). Pichli record
                 # mein abhi amount nahi hai, aur ye line bina date ke amount layi hai to
@@ -1676,7 +1667,32 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                     last_y = y
                     continue
 
-                if has_description and (has_date or has_transaction_amount):
+                # Naya multi-line cell jis ki PEHLI line mein na date hai na amount, jab ke
+                # pichli record mukammal hai (amount wali) aur agli line sirf amount layi hai:
+                # ye pichli record ka wrap nahi, naya transaction hai.
+                starts_new_cell = False
+                if (
+                    has_description
+                    and not has_date
+                    and not has_transaction_amount
+                    and started
+                    and last_record is not None
+                    and has_amount(last_record)
+                    and li + 1 < len(page_lines)
+                ):
+                    nxt = page_lines[li + 1]
+                    if 0 < nxt["y"] - y <= MAX_WRAP_GAP:
+                        nrow = [
+                            ((w[0] + w[2]) / 2, w[4], w[0], w[2])
+                            for w in nxt["words"]
+                        ]
+                        ndate, _, _ = extract_date_from_row(
+                            nrow, bounds.get("Date"), amount_left
+                        )
+                        if not ndate and has_amount(build_record(nrow, set(), bounds)):
+                            starts_new_cell = True
+
+                if has_description and (has_date or has_transaction_amount or starts_new_cell):
                     transactions.append(record)
                     started = True
                     last_record = record
@@ -1742,7 +1758,8 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     df = df.loc[~drop_mask].reset_index(drop=True)
 
     # ---------------- dates ----------------
-    @lru_cache(maxsize=None)
+    # NOTE: yahan lru_cache NAHI hai. Year-less dates ("02 Jan") har saal repeat hoti hain,
+    # cache se 2025 ki date 2024 ban jati thi aur year-state update nahi hota tha.
     def fmt(text):
         if pd.isna(text):
             return ""
@@ -1762,13 +1779,15 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         return text        # format na ban sake to scanned ki exact value
 
     df["Date"] = df["Date"].map(fmt)
-    closing_mask = df["Description"].str.lower().str.contains("closing|cosing|dosing", na=False)
+
+    # Sirf wo rows jinki description "closing" se shuru ho (OCR variants ke sath).
+    closing_mask = df["Description"].str.lower().str.contains(
+        r"^\s*(?:closing|cosing|dosing)\b", regex=True, na=False
+    )
     if debug and closing_mask.any():
         dbg("DROPPED by 'closing|cosing|dosing' filter:\n", df.loc[closing_mask].to_string())
     df = df[~closing_mask].reset_index(drop=True)
 
-    # IMPORTANT: numeric() comma, $, brackets, CR/DR wali valid amounts ko reject kar sakta tha.
-    # Isliye final row filter bhi AMOUNT_RE se hota hai, bilkul has_amount() ki tarah.
     amount_columns = ["Withdraw", "Deposit", "Balance"]
     valid_amount_mask = df[amount_columns].apply(
         lambda column: (
@@ -1811,7 +1830,7 @@ def check_td_bank(pdf_path):
         result, _ = ocr(img_bytes)
 
         if not result:
-            
+
             return extract_bank_statement(pdf_path)
 
         # Get OCR elements
@@ -1829,8 +1848,6 @@ def check_td_bank(pdf_path):
 
         # First 3 + last 3 elements
         check_elements = elements[:3] + elements[-3:]
-
-        
 
         # =================================================
         # TD IDENTIFICATION
@@ -1864,8 +1881,6 @@ def check_td_bank(pdf_path):
             " ",
             combined_text
         )
-
-        
 
         if re.search(r"\bTD\s+BANK\b", combined_text):
             return TD_bank(pdf_path)
