@@ -1,17 +1,16 @@
 import pymupdf as fitz
 
-pdf_path = r"D:\Github\PDF_Extraction\credit_card.pdf"
+pdf_path = r"Z:\Accounting\Bookkeeping\MANJOO ENTERPRISE INC. - Courier Serv\Bookkeeping\Bank\MANJOO ENT. INC. - 2025\Credit Card - 2025  -  PC MC 7068\08. Aug 2025  -  PC MC-7068.pdf"
 
 doc = fitz.open(pdf_path)
 
-for page_number, page in enumerate(doc, start=1):
+page = doc[0]          # pehla page (index 0)
+text = page.get_text("text")
 
-    text = page.get_text("text")
+print(f"\n{'=' * 80}")
+print("PAGE 1")
+print(f"{'=' * 80}\n")
 
-    print(f"\n{'=' * 80}")
-    print(f"PAGE {page_number}")
-    print(f"{'=' * 80}\n")
-
-    print(text)
+print(text)
 
 doc.close()

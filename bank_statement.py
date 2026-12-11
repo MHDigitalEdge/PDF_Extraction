@@ -119,39 +119,88 @@ def CC_to_number(s):
     return -v if neg else v
 
 
-def CC_parse_date(text, due=None):
+
+def CC_parse_date(text, due=None, day_first=False):
     """Text -> datetime. Saal na ho to payment due date se lagta hai."""
-    t = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", str(text).strip(), flags=re.I).replace(",", " ")
+
+    t = re.sub(
+        r"(\d)(st|nd|rd|th)\b",
+        r"\1",
+        str(text).strip(),
+        flags=re.I
+    ).replace(",", " ")
+
     t = " ".join(t.split())
 
     month = day = year = None
+
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", t)
+
     if m:
         year, month, day = int(m[1]), int(m[2]), int(m[3])
+
     else:
-        m = re.match(r"^([a-z]{3})[a-z]*\.?\s*(\d{1,2})(?:\s+(\d{4}))?$", t, re.I)
+        m = re.match(
+            r"^([a-z]{3})[a-z]*\.?\s*(\d{1,2})(?:\s+(\d{4}))?$",
+            t,
+            re.I
+        )
+
         if m:
-            month, day, year = CC_MONTH_MAP[m[1].lower()], int(m[2]), int(m[3]) if m[3] else None
+            month = CC_MONTH_MAP[m[1].lower()]
+            day = int(m[2])
+            year = int(m[3]) if m[3] else None
+
         else:
-            m = re.match(r"^(\d{1,2})\s*([a-z]{3})[a-z]*\.?(?:\s+(\d{4}))?$", t, re.I)
+            m = re.match(
+                r"^(\d{1,2})\s*([a-z]{3})[a-z]*\.?(?:\s+(\d{4}))?$",
+                t,
+                re.I
+            )
+
             if m:
-                month, day, year = CC_MONTH_MAP[m[2].lower()], int(m[1]), int(m[3]) if m[3] else None
+                month = CC_MONTH_MAP[m[2].lower()]
+                day = int(m[1])
+                year = int(m[3]) if m[3] else None
+
             else:
-                m = re.match(r"^(\d{1,2})[/\-.](\d{1,2})(?:[/\-.](\d{2,4}))?$", t)
+                m = re.match(
+                    r"^(\d{1,2})[/\-.](\d{1,2})(?:[/\-.](\d{2,4}))?$",
+                    t
+                )
+
                 if m:
-                    month, day = int(m[1]), int(m[2])        # MM/DD maana gaya hai
+                    first = int(m[1])
+                    second = int(m[2])
+
+                    if day_first:
+                        day, month = first, second
+                    else:
+                        month, day = first, second
+
                     year = int(m[3]) if m[3] else None
+
                     if year is not None and year < 100:
                         year += 2000
+
     if month is None:
         return pd.NaT
+
     try:
         if year is not None:
             return datetime(year, month, day)
+
         if due is None:
             return pd.NaT
+
         d = datetime(due.year, month, day)
-        return d if d <= due else datetime(due.year - 1, month, day)
+
+        return (
+            d
+            if d <= due
+            else datetime(due.year - 1, month, day)
+        )
+
     except ValueError:
         return pd.NaT
 
@@ -704,38 +753,87 @@ def CC_extract_with_tables(page, x_limit=None):
 # ------------------------------------------------------------------
 # MAIN FUNCTION
 # ------------------------------------------------------------------
+
 def CC_extract_credit_card(path, debug=False):
-    """Credit card PDF -> DataFrame
-    Columns: Transaction Date, Post Date, Description, Amount
-    Dates dd/mm/yy, Amount float (negative sign ke saath).
-    Payment due date: df.attrs['payment_due_date']"""
-    cols = ["Transaction Date", "Posting Date", "Description", "Amount"]
+
+    cols = [
+        "Transaction Date",
+        "Posting Date",
+        "Description",
+        "Amount"
+    ]
 
     doc = pymupdf.open(path)
+
     due = CC_find_payment_due_date(doc)
 
-    transactions, last_type_x, last_x_limit = [], None, None
+    # NEW: PDF ke header se date format detect karo
+    first_page_text = doc[0].get_text("text") if len(doc) else ""
+
+    day_first = bool(
+        re.search(r"\bdd\s*/\s*mm\b", first_page_text, re.I)
+    )
+
+    if debug:
+        print("Payment due date:", due)
+        print("Day first format:", day_first)
+
+    transactions = []
+    last_type_x = None
+    last_x_limit = None
+
     for page_num, page in enumerate(doc, 1):
+
         cut_y, type_x, x_limit = CC_find_header(page)
-        if cut_y is None:       # header nahi mila: page ke top se, pichla Type column / x_limit
-            cut_y, type_x, x_limit = 0, last_type_x, last_x_limit
+
+        if cut_y is None:
+            cut_y, type_x, x_limit = (
+                0,
+                last_type_x,
+                last_x_limit
+            )
         else:
-            last_type_x, last_x_limit = type_x, x_limit
+            last_type_x = type_x
+            last_x_limit = x_limit
 
         if debug:
             print(f"Page {page_num}")
-        records = CC_extract_with_lines(page, cut_y, type_x, x_limit, debug)
+
+        records = CC_extract_with_lines(
+            page,
+            cut_y,
+            type_x,
+            x_limit,
+            debug
+        )
+
         if not records and not CC_get_words(page)[1]:
             records = CC_extract_with_tables(page, x_limit)
+
         transactions.extend(records)
+
     doc.close()
 
     df = pd.DataFrame(transactions, columns=cols)
 
+    # NEW: detected date format pass karo
     for col in ("Transaction Date", "Posting Date"):
-        df[col] = pd.to_datetime(df[col].apply(lambda s: CC_parse_date(s, due))).dt.strftime("%d/%m/%Y")
+
+        df[col] = pd.to_datetime(
+            df[col].apply(
+                lambda s: CC_parse_date(
+                    s,
+                    due,
+                    day_first=day_first
+                )
+            )
+        ).dt.strftime("%d/%m/%Y")
+
     df["Amount"] = df["Amount"].apply(CC_to_number)
-    df = df.rename(columns={"Posting Date": "Post Date"}).reset_index(drop=True)
+
+    df = df.rename(
+        columns={"Posting Date": "Post Date"}
+    ).reset_index(drop=True)
 
     return df
 
