@@ -864,7 +864,11 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         "overdraft protection service",
         "fees paid",
         "account issued by",
+        "please ensure that you report",   # TD disclaimer
     )
+
+    # Table ki aakhri row: "Total 15,235.75 13,287.28"
+    TABLE_END_RE = re.compile(r"^\s*total(?:\s+-?\$?[\d,]+\.\d{2}){1,3}\s*$", re.I)
 
     def is_amount_value(value):
         value = OD_RE.sub("", str(value).replace(" ", ""))
@@ -1593,6 +1597,24 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 ]
                 tokens = [str(item[1]).strip().lower() for item in row_words]
                 raw = " ".join(str(item[1]).strip() for item in row_words)
+
+                # Total row ke baad main table khatam
+                if started and TABLE_END_RE.match(raw):
+                    dbg(f"p{page.number + 1} BREAK table end |", raw)
+                    break
+
+                # TD header box ("Branch No. Account No.") transaction nahi
+                if re.search(r"branch\s*no\.?.*account\s*no", raw, re.I):
+                    dbg(f"p{page.number + 1} SKIP statement header box |", raw)
+                    continue
+
+                # TD fee table: "TRANSACTIONS 21X1.25=$26.25 ..." / "Rebate Balance Waived Fees"
+                if re.search(
+                    r"\d+\s*x\s*\$?\d+\.\d{2}\s*=|rebate\s+balance|waived\s+fees", raw, re.I
+                ):
+                    dbg(f"p{page.number + 1} BREAK fee table |", raw)
+                    break
+
                 # Cheque-image pages: "Serial #: 648 Amount: $192.77" transaction nahi hai
                 if re.search(r"\bserial\s*#", raw, re.I) or re.match(
                     r"^\s*amount\s*:\s*\$?\s*[\d,]+(?:\.\d+)?\s*$", raw, re.I
@@ -1695,7 +1717,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 # Inke baad wrap-chain bhi tod do taake agli line pichli row mein na chipke.
                 if record["Description"].lower().startswith(
                     ("opening balance", "closing balance", "account fees",
-                     "starting balance")
+                     "starting balance","irregularities found ")
                 ):
                     dbg(f"p{page.number + 1} SKIP opening/closing/starting/fees |", raw)
                     last_record, last_y = None, None
@@ -1896,6 +1918,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         df["Date"] = df["Date"].replace("", pd.NA).ffill().fillna("")
 
     return df
+
 
 ocr = RapidOCR()
 CARD_TYPE_KEYWORDS = ("mastercard", "visa", "card","visaj")
