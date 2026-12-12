@@ -855,8 +855,19 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     )
     int_state = {"allow": False}
 
+    # TD overdraft suffix: 341.07OD  (digit ke foran baad OD)
+    OD_RE = re.compile(r"(?<=\d)OD$", re.I)
+
+    # Un sections/tables ke markers jo transaction table ke baad aate hain (TD fee + overdraft tables)
+    EXTRA_NON_TXN_MARKERS = (
+        "account/transaction type",
+        "overdraft protection service",
+        "fees paid",
+        "account issued by",
+    )
+
     def is_amount_value(value):
-        value = str(value).replace(" ", "")
+        value = OD_RE.sub("", str(value).replace(" ", ""))
         if AMOUNT_RE.fullmatch(value):
             return True
         return int_state["allow"] and bool(
@@ -1055,7 +1066,11 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
         return bool(EXACT_WORD_MARKERS & token_set) and len(tokens) <= 4
 
     def is_non_transaction_section(raw):
-        return any(marker in raw.lower() for marker in NON_TRANSACTION_MARKERS)
+        low = raw.lower()
+        return (
+            any(marker in low for marker in NON_TRANSACTION_MARKERS)
+            or any(marker in low for marker in EXTRA_NON_TXN_MARKERS)
+        )
 
     def is_repeated_header(tokens):
         token_set = set(tokens)
@@ -1103,7 +1118,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
             if str(record["Description"]).strip():
                 desc_parts.extend(
                     w for w in overflow
-                    if re.search(r"[A-Za-z]", w) and w.lower() not in ("cr", "dr")
+                    if re.search(r"[A-Za-z]", w) and w.lower() not in ("cr", "dr", "od")
                 )
 
         text = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", " ".join(desc_parts))
@@ -1298,11 +1313,80 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
 
         return low
 
+
+    # ------------------------------------------------------
+    # NATIVE WORDS (fragmented text layer fix)
+    # ------------------------------------------------------
+    def rebuilt_words(page, gap_tol=1.0, row_tol=2.0):
+        """Poore page ke chars se words dobara banao.
+
+        Kuch PDFs (jaise TD) mein text tukron mein hota hai: words ke beech ghalat
+        jagah extra space chars aur lines beech se toot jati hain ("Descri pt",
+        "MA R06"), is liye page.get_text("words") 'Date' ko 'Da' + 'te' bana deta
+        hai aur header detect nahi hota. Yahan space chars ignore karke, chars ko
+        y-row ke hisab se jor kar sirf asli horizontal gap (> gap_tol) par word
+        todte hain. Vertical/diagonal text yahan shamil nahi (wo waise bhi filter
+        hota hai)."""
+        raw = page.get_text("rawdict", flags=DICT_FLAGS)
+        chars = []
+        for block in raw["blocks"]:
+            for line in block.get("lines", ()):
+                if abs(line["dir"][1]) > 0.5:
+                    continue
+                for span in line["spans"]:
+                    for c in span["chars"]:
+                        if c["c"].strip():
+                            chars.append((*c["bbox"], c["c"]))
+
+        chars.sort(key=lambda c: (c[1] + c[3]) / 2)
+        rows = []
+        for c in chars:
+            yc = (c[1] + c[3]) / 2
+            if rows and abs(rows[-1][0] - yc) <= row_tol:
+                rows[-1][1].append(c)
+            else:
+                rows.append([yc, [c]])
+
+        words = []
+        for _, row in rows:
+            row.sort(key=lambda c: c[0])
+            group = [row[0]]
+            for prev, cur in zip(row, row[1:]):
+                if cur[0] - prev[2] > gap_tol:
+                    words.append(group)
+                    group = [cur]
+                else:
+                    group.append(cur)
+            words.append(group)
+
+        return [
+            (
+                min(c[0] for c in g), min(c[1] for c in g),
+                max(c[2] for c in g), max(c[3] for c in g),
+                "".join(c[4] for c in g),
+            )
+            for g in words
+        ]
+
+    def native_words(page):
+        """Normal get_text('words'); lekin text layer fragmented ho to rebuilt words."""
+        default = page.get_text("words")
+        if len(default) < 20:
+            return default
+        try:
+            rebuilt = rebuilt_words(page)
+        except Exception:
+            return default
+        # Fragmented PDF mein rebuilt words ki tadad default se bohat kam hoti hai.
+        if rebuilt and len(default) > 1.25 * len(rebuilt):
+            return rebuilt
+        return default
+
     def get_words(page):
         page_number = page.number
 
         if page_number not in cache:
-            native = page.get_text("words")
+            native = native_words(page)
 
             if is_scanned(native):
                 cache[page_number] = (ocr_table_only(page), True)
@@ -1525,7 +1609,8 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
 
                 if is_non_transaction_section(raw):
                     dbg(f"p{page.number + 1} BREAK non-transaction section:",
-                        [m for m in NON_TRANSACTION_MARKERS if m in raw.lower()], "|", raw)
+                        [m for m in tuple(NON_TRANSACTION_MARKERS) + EXTRA_NON_TXN_MARKERS
+                         if m in raw.lower()], "|", raw)
                     break
 
                 # Dynamic page/footer filter (standalone page numbers, combined OCR footers).
@@ -1596,7 +1681,7 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 # Header-less page par pehli asli row: Balance decimals wala ho to ye
                 # transaction row hai, is liye integer debit/credit bhi accept karo.
                 if not int_state["allow"] and AMOUNT_RE.fullmatch(
-                    record["Balance"].replace(" ", "")
+                    OD_RE.sub("", record["Balance"].replace(" ", ""))
                 ):
                     int_state["allow"] = True
                     strict_seen = True
@@ -1605,12 +1690,14 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
                 if detected_date:
                     record["Date"] = detected_date
 
-                # Opening/Closing balance aur "Account Fees: $x" summary lines transaction nahi.
+                # Opening/Closing/Starting balance aur "Account Fees: $x" summary lines
+                # transaction nahi. "Balance Forward" row KEEP hoti hai (output mein chahiye).
                 # Inke baad wrap-chain bhi tod do taake agli line pichli row mein na chipke.
                 if record["Description"].lower().startswith(
-                    ("opening balance", "closing balance", "account fees")
+                    ("opening balance", "closing balance", "account fees",
+                     "starting balance")
                 ):
-                    dbg(f"p{page.number + 1} SKIP opening/closing/fees |", raw)
+                    dbg(f"p{page.number + 1} SKIP opening/closing/starting/fees |", raw)
                     last_record, last_y = None, None
                     continue
 
@@ -1738,15 +1825,20 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     desc_lower = df["Description"].str.strip().str.lower()
     date_empty = df["Date"].str.strip().eq("")
 
-    amount_mask = pd.Series(False, index=df.index)
-    for column in ("Withdraw", "Deposit", "Balance"):
-        amount_mask |= (
-            df[column]
+    def amount_series_ok(series):
+        """Amount column ko validate karo (spaces aur TD 'OD' suffix hata kar)."""
+        return (
+            series
             .astype(str)
             .str.replace(" ", "", regex=False)
+            .str.replace(r"(?i)(?<=\d)OD$", "", regex=True)
             .str.fullmatch(ANY_AMOUNT_RE)
             .fillna(False)
         )
+
+    amount_mask = pd.Series(False, index=df.index)
+    for column in ("Withdraw", "Deposit", "Balance"):
+        amount_mask |= amount_series_ok(df[column])
 
     drop_mask = desc_lower.str.startswith("closing") | (
         date_empty
@@ -1789,24 +1881,21 @@ def extract_bank_statement(path, fill_dates=False, debug=False):
     df = df[~closing_mask].reset_index(drop=True)
 
     amount_columns = ["Withdraw", "Deposit", "Balance"]
-    valid_amount_mask = df[amount_columns].apply(
-        lambda column: (
-            column.astype(str)
-            .str.replace(" ", "", regex=False)
-            .str.fullmatch(ANY_AMOUNT_RE)
-            .fillna(False)
-        )
-    ).any(axis=1)
+    valid_amount_mask = df[amount_columns].apply(amount_series_ok).any(axis=1)
 
     if debug and (~valid_amount_mask).any():
         dbg("DROPPED because no valid amount (AMOUNT_RE):\n", df.loc[~valid_amount_mask].to_string())
     df = df.loc[valid_amount_mask].reset_index(drop=True)
 
+    # TD overdraft balance: "1,091.86OD" -> "-1,091.86"
+    df["Balance"] = df["Balance"].astype(str).str.replace(
+        r"(?i)^\s*\$?([\d,]+(?:\.\d+)?)\s*OD$", r"-\1", regex=True
+    )
+
     if fill_dates:
         df["Date"] = df["Date"].replace("", pd.NA).ffill().fillna("")
 
     return df
-
 
 ocr = RapidOCR()
 CARD_TYPE_KEYWORDS = ("mastercard", "visa", "card","visaj")

@@ -1,6 +1,6 @@
 import pymupdf as fitz
 
-pdf_path = r"Z:\Accounting\Bookkeeping\MANJOO ENTERPRISE INC. - Courier Serv\Bookkeeping\Bank\MANJOO ENT. INC. - 2025\Credit Card - 2025  -  PC MC 7068\08. Aug 2025  -  PC MC-7068.pdf"
+pdf_path = r"D:\Github\PDF_Extraction\data\03. Mar 2026  -  Personal TD 8846.pdf"
 
 doc = fitz.open(pdf_path)
 
